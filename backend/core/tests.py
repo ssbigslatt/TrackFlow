@@ -1,0 +1,623 @@
+from django.contrib.auth import get_user_model
+from django.test import TestCase, Client
+from unittest.mock import patch
+from decimal import Decimal
+import os
+from cryptography.fernet import Fernet
+from rest_framework.test import APIClient
+
+from .models import AIModel, AIProvider, Agent, AgentExecution, Department, Project, Task
+from .services.key_vault import decrypt_api_key, encrypt_api_key
+
+
+class HealthEndpointTests(TestCase):
+    def test_health_endpoint_returns_service_identity(self):
+        response = self.client.get("/api/health/")
+        self.assertIn(response.status_code, (200, 503))
+        self.assertEqual(response.json()["service"], "bc-labs-ai-api")
+        self.assertIn(response.json()["status"], ("ok", "degraded"))
+        self.assertIn(response.json()["database"], ("ok", "unavailable"))
+
+
+class WorkforceRegistryTests(TestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.admin = user_model.objects.create_superuser(
+            username="chairman-test", email="chairman@example.test", password="test-only-password"
+        )
+        self.client = APIClient()
+
+    def test_anonymous_users_cannot_read_agent_registry(self):
+        response = self.client.get("/api/agents/")
+        self.assertIn(response.status_code, (401, 403))
+
+    def test_staff_can_create_department_and_agent(self):
+        self.client.force_authenticate(user=self.admin)
+        department_response = self.client.post(
+            "/api/departments/",
+            {"name": "Test Software Development", "description": "Build BC Labs products"},
+            format="json",
+        )
+        self.assertEqual(department_response.status_code, 201)
+        department_id = department_response.data["id"]
+
+        agent_response = self.client.post(
+            "/api/agents/",
+            {
+                "name": "AI Software Architect",
+                "department": department_id,
+                "role": "Software Architect",
+                "description": "Designs secure and maintainable systems.",
+                "responsibilities": ["Review requirements", "Propose architecture"],
+                "allowed_tools": [],
+                "model_policy": "smart",
+                "autonomy_level": "restricted",
+                "status": "draft",
+            },
+            format="json",
+        )
+        self.assertEqual(agent_response.status_code, 201)
+        self.assertEqual(agent_response.data["department_name"], "Test Software Development")
+        self.assertEqual(Agent.objects.count(), 1)
+
+    def test_command_summary_uses_real_database_counts(self):
+        self.client.force_authenticate(user=self.admin)
+        department = Department.objects.create(name="Test Marketing", slug="test-marketing")
+        agent = Agent.objects.create(
+            name="Market Research Agent",
+            slug="market-research-agent",
+            department=department,
+            role="Market Research",
+            status=Agent.Status.ACTIVE,
+        )
+        project = Project.objects.create(name="Approval Summary Project", created_by=self.admin)
+        task = Task.objects.create(
+            project=project, title="Review campaign", assigned_agent=agent, created_by=self.admin,
+        )
+        AgentExecution.objects.create(
+            task=task, agent=agent, requested_by=self.admin,
+            input_prompt="Prepare the campaign plan.",
+            status=AgentExecution.Status.AWAITING_APPROVAL,
+        )
+        response = self.client.get("/api/command-summary/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["agents"], 1)
+        self.assertEqual(response.data["active_agents"], 1)
+        self.assertEqual(response.data["pending_approvals"], 1)
+
+
+class ChairmanSessionAuthTests(TestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.chairman = user_model.objects.create_user(
+            username="chairman", password="strong-test-password", is_staff=True
+        )
+        self.client = Client(enforce_csrf_checks=True)
+
+    def test_staff_can_login_and_read_session(self):
+        self.client.get("/api/auth/csrf/")
+        csrf_token = self.client.cookies["csrftoken"].value
+        login_response = self.client.post(
+            "/api/auth/login/",
+            data='{"username":"chairman","password":"strong-test-password"}',
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(login_response.status_code, 200)
+        self.assertTrue(login_response.json()["authenticated"])
+        self.assertEqual(self.client.get("/api/auth/me/").status_code, 200)
+
+    def test_non_staff_user_cannot_login(self):
+        user_model = get_user_model()
+        user_model.objects.create_user(username="client-user", password="client-password")
+        self.client.get("/api/auth/csrf/")
+        csrf_token = self.client.cookies["csrftoken"].value
+        response = self.client.post(
+            "/api/auth/login/",
+            data='{"username":"client-user","password":"client-password"}',
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(response.status_code, 401)
+
+
+class ProjectAndTaskTests(TestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.admin = user_model.objects.create_superuser(
+            username="project-chairman", email="projects@example.test", password="test-only-password"
+        )
+        self.api = APIClient()
+        self.api.force_authenticate(user=self.admin)
+
+    def test_staff_can_create_project_and_task(self):
+        project_response = self.api.post(
+            "/api/projects/",
+            {
+                "name": "School ERP Implementation",
+                "client_name": "Demo School",
+                "description": "Implement the school management platform.",
+                "status": "planning",
+            },
+            format="json",
+        )
+        self.assertEqual(project_response.status_code, 201)
+        project_id = project_response.data["id"]
+        self.assertEqual(project_response.data["created_by_username"], "project-chairman")
+
+        task_response = self.api.post(
+            "/api/tasks/",
+            {
+                "project": project_id,
+                "title": "Gather school requirements",
+                "description": "Document academic and finance workflows.",
+                "status": "todo",
+                "priority": "high",
+            },
+            format="json",
+        )
+        self.assertEqual(task_response.status_code, 201)
+        self.assertEqual(task_response.data["project_name"], "School ERP Implementation")
+        self.assertEqual(Task.objects.count(), 1)
+
+    def test_tasks_can_be_filtered_by_project(self):
+        project_one = Project.objects.create(name="Project One", created_by=self.admin)
+        project_two = Project.objects.create(name="Project Two", created_by=self.admin)
+        Task.objects.create(project=project_one, title="Task One", created_by=self.admin)
+        Task.objects.create(project=project_two, title="Task Two", created_by=self.admin)
+
+        response = self.api.get(f"/api/tasks/?project={project_one.id}")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data), 1)
+        self.assertEqual(response.data[0]["title"], "Task One")
+
+    def test_inactive_agent_cannot_be_assigned_to_task(self):
+        department = Department.objects.create(name="Project Test Department", slug="project-test-department")
+        agent = Agent.objects.create(
+            name="Draft Agent",
+            slug="draft-agent",
+            department=department,
+            role="Developer",
+            status=Agent.Status.DRAFT,
+        )
+        project = Project.objects.create(name="Agent Assignment Project", created_by=self.admin)
+        response = self.api.post(
+            "/api/tasks/",
+            {
+                "project": project.id,
+                "title": "Build login page",
+                "assigned_agent": agent.id,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Only active agents", str(response.data))
+
+
+class AgentExecutionApiTests(TestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.admin = user_model.objects.create_superuser(
+            username="execution-chairman", email="execution@example.test", password="test-only-password"
+        )
+        self.api = APIClient()
+        self.api.force_authenticate(user=self.admin)
+        self.department = Department.objects.create(name="Execution Test", slug="execution-test")
+        self.agent = Agent.objects.create(
+            name="Execution Test Agent",
+            slug="execution-test-agent",
+            department=self.department,
+            role="Analyst",
+            status=Agent.Status.ACTIVE,
+            autonomy_level=Agent.AutonomyLevel.STANDARD,
+        )
+        self.project = Project.objects.create(name="Execution Project", created_by=self.admin)
+        self.task = Task.objects.create(
+            project=self.project,
+            title="Analyze requirements",
+            assigned_agent=self.agent,
+            created_by=self.admin,
+        )
+
+    @patch("core.tasks.execute_agent_task.delay")
+    def test_active_agent_execution_is_queued(self, enqueue):
+        response = self.api.post(
+            "/api/executions/",
+            {"task": self.task.id, "input_prompt": "Analyze the task and propose a plan."},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.data["status"], AgentExecution.Status.QUEUED)
+        enqueue.assert_called_once()
+
+    @patch("core.tasks.execute_agent_task.delay")
+    def test_approval_required_agent_waits_until_chairman_approves(self, enqueue):
+        self.agent.autonomy_level = Agent.AutonomyLevel.APPROVAL_REQUIRED
+        self.agent.save(update_fields=["autonomy_level"])
+        response = self.api.post(
+            "/api/executions/",
+            {"task": self.task.id, "input_prompt": "Prepare a deployment plan."},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.data["status"], AgentExecution.Status.AWAITING_APPROVAL)
+        enqueue.assert_not_called()
+
+        approval = self.api.post(f"/api/executions/{response.data['id']}/approve/", {}, format="json")
+        self.assertEqual(approval.status_code, 202)
+        self.assertEqual(approval.data["status"], AgentExecution.Status.QUEUED)
+        enqueue.assert_called_once()
+
+    def test_chairman_can_reject_an_execution_waiting_for_approval(self):
+        execution = AgentExecution.objects.create(
+            task=self.task,
+            agent=self.agent,
+            requested_by=self.admin,
+            input_prompt="Prepare a deployment plan.",
+            status=AgentExecution.Status.AWAITING_APPROVAL,
+        )
+        response = self.api.post(f"/api/executions/{execution.id}/reject/", {}, format="json")
+        execution.refresh_from_db()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["status"], AgentExecution.Status.CANCELLED)
+        self.assertEqual(execution.error_message, "Rejected by Chairman.")
+        self.assertIsNotNone(execution.finished_at)
+
+    def test_reject_is_not_allowed_after_an_execution_leaves_approval_queue(self):
+        execution = AgentExecution.objects.create(
+            task=self.task,
+            agent=self.agent,
+            requested_by=self.admin,
+            input_prompt="Prepare a deployment plan.",
+            status=AgentExecution.Status.QUEUED,
+        )
+        response = self.api.post(f"/api/executions/{execution.id}/reject/", {}, format="json")
+        self.assertEqual(response.status_code, 400)
+
+    def test_unassigned_task_cannot_be_executed(self):
+        self.task.assigned_agent = None
+        self.task.save(update_fields=["assigned_agent"])
+        response = self.api.post(
+            "/api/executions/",
+            {"task": self.task.id, "input_prompt": "Do the work."},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+
+    @patch("core.tasks.generate_agent_response", return_value=("Requirements analysis complete.", "test-model", "Test Provider", {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": 140, "usage_reported": True, "estimated_cost_usd": "0.00010000", "latency_ms": 250, "routing_reason": "Test route"}))
+    def test_worker_saves_agent_output_and_moves_task_to_review(self, generate):
+        execution = AgentExecution.objects.create(
+            task=self.task,
+            agent=self.agent,
+            requested_by=self.admin,
+            input_prompt="Analyze the task.",
+        )
+        from .tasks import execute_agent_task
+        result = execute_agent_task.run(execution.id)
+        execution.refresh_from_db()
+        self.task.refresh_from_db()
+        self.assertEqual(result, AgentExecution.Status.SUCCEEDED)
+        self.assertEqual(execution.output_text, "Requirements analysis complete.")
+        self.assertEqual(execution.model, "test-model")
+        self.assertEqual(execution.provider, "Test Provider")
+        self.assertEqual(execution.prompt_tokens, 100)
+        self.assertEqual(execution.completion_tokens, 40)
+        self.assertEqual(execution.total_tokens, 140)
+        self.assertTrue(execution.usage_reported)
+        self.assertEqual(str(execution.estimated_cost_usd), "0.00010000")
+        self.assertEqual(execution.latency_ms, 250)
+        self.assertEqual(execution.routing_reason, "Test route")
+        self.assertEqual(self.task.status, Task.Status.IN_REVIEW)
+        generate.assert_called_once()
+
+
+    @patch("core.tasks.generate_agent_response")
+    def test_duplicate_delivery_does_not_restart_a_running_execution(self, generate):
+        execution = AgentExecution.objects.create(
+            task=self.task,
+            agent=self.agent,
+            requested_by=self.admin,
+            input_prompt="Analyze the task.",
+            status=AgentExecution.Status.RUNNING,
+            attempts=1,
+        )
+        from .tasks import execute_agent_task
+        result = execute_agent_task.run(execution.id)
+
+        execution.refresh_from_db()
+        self.assertEqual(result, AgentExecution.Status.RUNNING)
+        self.assertEqual(execution.status, AgentExecution.Status.RUNNING)
+        self.assertEqual(execution.attempts, 1)
+        generate.assert_not_called()
+
+
+class AIModelManagementTests(TestCase):
+    def setUp(self):
+        self.admin = get_user_model().objects.create_superuser(
+            username="model-chairman", email="models@example.test", password="test-only-password"
+        )
+        self.api = APIClient()
+        self.api.force_authenticate(user=self.admin)
+        self.encryption_key = Fernet.generate_key().decode()
+        self.key_patch = patch.dict(os.environ, {"AI_ENCRYPTION_KEY": self.encryption_key})
+        self.key_patch.start()
+        self.addCleanup(self.key_patch.stop)
+
+    def test_provider_api_key_is_encrypted_and_never_returned(self):
+        response = self.api.post(
+            "/api/ai-providers/",
+            {
+                "name": "OpenAI",
+                "base_url": "https://api.openai.com/v1",
+                "api_key": "sk-test-secret-value",
+                "is_active": True,
+                "is_default": True,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertNotIn("api_key", response.data)
+        self.assertNotIn("sk-test-secret-value", str(response.data))
+        provider = AIProvider.objects.get(pk=response.data["id"])
+        self.assertNotEqual(provider.api_key_encrypted, "sk-test-secret-value")
+        self.assertEqual(decrypt_api_key(provider.api_key_encrypted), "sk-test-secret-value")
+        self.assertEqual(response.data["masked_key"], "••••••••alue")
+
+    def test_staff_can_create_model_and_set_default(self):
+        provider = AIProvider.objects.create(
+            name="Test Provider", slug="test-provider", base_url="https://example.com/v1", is_active=True
+        )
+        response = self.api.post(
+            "/api/ai-models/",
+            {
+                "provider": provider.id,
+                "model_id": "test-chat-model",
+                "display_name": "Test Chat Model",
+                "capabilities": ["text", "reasoning"],
+                "context_window": 32000,
+                "input_cost_per_million": "0.150000",
+                "output_cost_per_million": "0.600000",
+                "is_enabled": True,
+                "is_default": True,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(AIModel.objects.get(pk=response.data["id"]).is_default)
+
+    @patch("core.services.ai_provider.test_provider_connection", return_value=[{"id": "model-a", "owned_by": "provider"}])
+    def test_provider_connection_test_returns_discovered_models(self, test_connection):
+        provider = AIProvider.objects.create(
+            name="Test Provider", slug="test-provider-connect", base_url="https://example.com/v1",
+            api_key_encrypted="encrypted-placeholder", is_active=True,
+        )
+        response = self.api.post(f"/api/ai-providers/{provider.id}/test/", {}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["ok"])
+        self.assertEqual(response.data["models"][0]["id"], "model-a")
+        test_connection.assert_called_once_with(provider)
+
+    def test_anonymous_users_cannot_manage_providers(self):
+        self.api.force_authenticate(user=None)
+        response = self.api.get("/api/ai-providers/")
+        self.assertIn(response.status_code, (401, 403))
+
+
+    @patch("core.services.ai_provider._request_json", return_value={"choices": [{"message": {"content": "Configured model response"}}]})
+    def test_agent_execution_uses_default_database_provider_and_model(self, request_json):
+        provider = AIProvider.objects.create(
+            name="Configured Provider",
+            slug="configured-provider",
+            base_url="https://api.example.test/v1",
+            api_key_encrypted=encrypt_api_key("configured-secret"),
+            is_active=True,
+            is_default=True,
+        )
+        AIModel.objects.create(
+            provider=provider,
+            model_id="configured-chat-model",
+            display_name="Configured Chat",
+            is_enabled=True,
+            is_default=True,
+        )
+        from .services.ai_provider import generate_agent_response
+        result = generate_agent_response(system_prompt="System", user_prompt="Hello")
+        self.assertEqual(result[:3], ("Configured model response", "configured-chat-model", "Configured Provider"))
+        self.assertIsNone(result[3]["estimated_cost_usd"])
+        self.assertEqual(request_json.call_args.args[0], "https://api.example.test/v1/chat/completions")
+
+
+class AIUsageAndRoutingTests(TestCase):
+    def setUp(self):
+        self.admin = get_user_model().objects.create_superuser(
+            username="usage-chairman", email="usage@example.test", password="test-only-password"
+        )
+        self.api = APIClient()
+        self.api.force_authenticate(user=self.admin)
+        self.encryption_key = Fernet.generate_key().decode()
+        self.key_patch = patch.dict(os.environ, {"AI_ENCRYPTION_KEY": self.encryption_key})
+        self.key_patch.start()
+        self.addCleanup(self.key_patch.stop)
+        self.department = Department.objects.create(name="Usage Software", slug="usage-software")
+        self.agent = Agent.objects.create(
+            name="Software Developer", slug="usage-software-developer",
+            department=self.department, role="Software Developer",
+            status=Agent.Status.ACTIVE, model_policy=Agent.ModelPolicy.SMART,
+        )
+        self.project = Project.objects.create(name="Usage Project", created_by=self.admin)
+        self.task = Task.objects.create(
+            project=self.project, title="Implement Django API endpoint",
+            description="Write and test backend code.", assigned_agent=self.agent,
+            created_by=self.admin,
+        )
+
+    def make_provider(self, name, slug, default=False):
+        return AIProvider.objects.create(
+            name=name, slug=slug, base_url=f"https://{slug}.example.test/v1",
+            api_key_encrypted=encrypt_api_key(f"secret-{slug}"), is_active=True, is_default=default,
+        )
+
+    def test_smart_router_prefers_free_model_and_records_usage(self):
+        paid_provider = self.make_provider("Paid Provider", "paid-provider", default=True)
+        free_provider = self.make_provider("Free Provider", "free-provider")
+        AIModel.objects.create(
+            provider=paid_provider, model_id="paid-coder", display_name="Paid Coder",
+            capabilities=["text", "coding", "reasoning"], pricing_status=AIModel.PricingStatus.PAID,
+            input_cost_per_million="1.000000", output_cost_per_million="2.000000", is_default=True,
+        )
+        AIModel.objects.create(
+            provider=free_provider, model_id="free-coder", display_name="Free Coder",
+            capabilities=["text", "coding", "reasoning"], pricing_status=AIModel.PricingStatus.FREE,
+        )
+        response_payload = {
+            "choices": [{"message": {"content": "Implemented the endpoint plan."}}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 80, "total_tokens": 200},
+        }
+        with patch("core.services.ai_provider._request_json", return_value=response_payload) as request:
+            from .services.ai_provider import generate_agent_response
+            result = generate_agent_response(
+                system_prompt="You are a developer.", user_prompt="Build this API.",
+                agent=self.agent, task=self.task,
+            )
+        self.assertEqual(result[1], "free-coder")
+        self.assertEqual(result[2], "Free Provider")
+        self.assertEqual(result[3]["total_tokens"], 200)
+        self.assertEqual(result[3]["estimated_cost_usd"], 0)
+        self.assertIn("coding", result[3]["routing_reason"])
+        self.assertIn("free-provider.example.test", request.call_args.args[0])
+
+    def test_smart_router_falls_back_after_provider_rate_limit(self):
+        first = self.make_provider("First Free", "first-free", default=True)
+        second = self.make_provider("Second Free", "second-free")
+        AIModel.objects.create(
+            provider=first, model_id="free-first", capabilities=["text", "coding"],
+            pricing_status=AIModel.PricingStatus.FREE,
+        )
+        AIModel.objects.create(
+            provider=second, model_id="free-second", capabilities=["text", "coding"],
+            pricing_status=AIModel.PricingStatus.FREE,
+        )
+        from .services.ai_provider import AIProviderError, generate_agent_response
+        payload = {
+            "choices": [{"message": {"content": "Fallback worked."}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        }
+        with patch("core.services.ai_provider._request_json", side_effect=[AIProviderError("Rate limited"), payload]) as request:
+            result = generate_agent_response(
+                system_prompt="System", user_prompt="Build code", agent=self.agent, task=self.task,
+            )
+        self.assertEqual(result[1], "free-second")
+        self.assertIn("Automatic fallback", result[3]["routing_reason"])
+        self.assertEqual(request.call_count, 2)
+
+    def test_real_provider_router_and_worker_complete_execution_end_to_end(self):
+        provider = self.make_provider("Integrated Provider", "integrated-provider", default=True)
+        AIModel.objects.create(
+            provider=provider,
+            model_id="integrated-free-model",
+            capabilities=["text", "coding", "reasoning"],
+            pricing_status=AIModel.PricingStatus.FREE,
+        )
+        execution = AgentExecution.objects.create(
+            task=self.task,
+            agent=self.agent,
+            requested_by=self.admin,
+            input_prompt="Implement and explain a small Django API endpoint.",
+        )
+        response_payload = {
+            "choices": [{"message": {"content": "The endpoint implementation plan is ready."}}],
+            "usage": {"prompt_tokens": 75, "completion_tokens": 45, "total_tokens": 120},
+        }
+        with patch("core.services.ai_provider._request_json", return_value=response_payload) as request:
+            from .tasks import execute_agent_task
+            result = execute_agent_task.run(execution.id)
+
+        execution.refresh_from_db()
+        self.task.refresh_from_db()
+        self.assertEqual(result, AgentExecution.Status.SUCCEEDED)
+        self.assertEqual(execution.output_text, "The endpoint implementation plan is ready.")
+        self.assertEqual(execution.provider, "Integrated Provider")
+        self.assertEqual(execution.model, "integrated-free-model")
+        self.assertEqual(execution.total_tokens, 120)
+        self.assertTrue(execution.usage_reported)
+        self.assertEqual(execution.estimated_cost_usd, Decimal("0"))
+        self.assertEqual(execution.attempts, 1)
+        self.assertEqual(self.task.status, Task.Status.IN_REVIEW)
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(
+            request.call_args.args[0],
+            "https://integrated-provider.example.test/v1/chat/completions",
+        )
+
+    def test_worker_marks_execution_failed_when_all_provider_routes_fail(self):
+        provider = self.make_provider("Unavailable Provider", "unavailable-provider", default=True)
+        AIModel.objects.create(
+            provider=provider,
+            model_id="unavailable-model",
+            capabilities=["text", "coding", "reasoning"],
+            pricing_status=AIModel.PricingStatus.FREE,
+        )
+        execution = AgentExecution.objects.create(
+            task=self.task,
+            agent=self.agent,
+            requested_by=self.admin,
+            input_prompt="Implement the requested endpoint.",
+        )
+        from .services.ai_provider import AIProviderError
+        with patch(
+            "core.services.ai_provider._request_json",
+            side_effect=AIProviderError("Provider temporarily unavailable"),
+        ) as request:
+            from .tasks import execute_agent_task
+            result = execute_agent_task.run(execution.id)
+
+        execution.refresh_from_db()
+        self.task.refresh_from_db()
+        self.assertEqual(result, AgentExecution.Status.FAILED)
+        self.assertIn("All eligible AI model routes failed", execution.error_message)
+        self.assertEqual(execution.attempts, 1)
+        self.assertIsNotNone(execution.finished_at)
+        self.assertEqual(self.task.status, Task.Status.BACKLOG)
+        self.assertEqual(request.call_count, 1)
+
+    def test_paid_model_cost_is_calculated_from_reported_tokens(self):
+        provider = self.make_provider("Paid Metered Provider", "paid-metered-provider", default=True)
+        model = AIModel.objects.create(
+            provider=provider, model_id="metered-model", capabilities=["text", "coding"],
+            pricing_status=AIModel.PricingStatus.PAID,
+            input_cost_per_million="1.000000", output_cost_per_million="2.000000",
+        )
+        from .services.ai_provider import _usage_details
+        details = _usage_details(
+            {"usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150}},
+            model, 200, "test",
+        )
+        self.assertEqual(details["estimated_cost_usd"], Decimal("0.000200"))
+
+    def test_unknown_pricing_is_not_reported_as_free(self):
+        provider = self.make_provider("Unknown Provider", "unknown-provider", default=True)
+        model = AIModel.objects.create(
+            provider=provider, model_id="unknown-model", capabilities=["text", "coding"],
+            pricing_status=AIModel.PricingStatus.UNKNOWN,
+        )
+        from .services.ai_provider import _usage_details
+        details = _usage_details(
+            {"usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}},
+            model, 100, "test",
+        )
+        self.assertIsNone(details["estimated_cost_usd"])
+
+    def test_usage_summary_reports_tokens_and_unknown_costs(self):
+        execution = AgentExecution.objects.create(
+            task=self.task, agent=self.agent, requested_by=self.admin,
+            input_prompt="Test", status=AgentExecution.Status.SUCCEEDED,
+            provider="Free Provider", model="free-coder",
+            prompt_tokens=120, completion_tokens=80, total_tokens=200,
+            usage_reported=True, estimated_cost_usd="0.00000000", latency_ms=250,
+        )
+        response = self.api.get("/api/usage/summary/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["totals"]["total_tokens"], 200)
+        self.assertEqual(response.data["totals"]["executions"], 1)
+        self.assertEqual(response.data["totals"]["estimated_cost_usd"], "0E-8")
+        self.assertEqual(response.data["by_model"][0]["model"], "free-coder")

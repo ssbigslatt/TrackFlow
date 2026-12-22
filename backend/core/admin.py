@@ -1,0 +1,62 @@
+from django.contrib import admin
+from .models import AIModel, AIProvider, Agent, AgentExecution, Department, Project, Task
+
+
+@admin.register(Department)
+class DepartmentAdmin(admin.ModelAdmin):
+    list_display = ("name", "slug", "is_active", "sort_order", "updated_at")
+    list_filter = ("is_active",)
+    search_fields = ("name", "description")
+    prepopulated_fields = {"slug": ("name",)}
+
+
+@admin.register(Agent)
+class AgentAdmin(admin.ModelAdmin):
+    list_display = ("name", "department", "role", "status", "model_policy", "autonomy_level")
+    list_filter = ("department", "status", "model_policy", "autonomy_level")
+    search_fields = ("name", "role", "description")
+    prepopulated_fields = {"slug": ("name",)}
+
+
+class TaskInline(admin.TabularInline):
+    model = Task
+    extra = 0
+    fields = ("title", "status", "priority", "assigned_agent", "due_date")
+
+
+@admin.register(Project)
+class ProjectAdmin(admin.ModelAdmin):
+    list_display = ("name", "client_name", "status", "target_date", "created_by", "updated_at")
+    list_filter = ("status",)
+    search_fields = ("name", "client_name", "description")
+    inlines = (TaskInline,)
+
+
+@admin.register(Task)
+class TaskAdmin(admin.ModelAdmin):
+    list_display = ("title", "project", "status", "priority", "assigned_agent", "due_date")
+    list_filter = ("status", "priority", "project")
+    search_fields = ("title", "description", "project__name")
+
+
+@admin.register(AgentExecution)
+class AgentExecutionAdmin(admin.ModelAdmin):
+    list_display = ("id", "agent", "task", "status", "provider", "model", "total_tokens", "estimated_cost_usd", "attempts", "created_at", "finished_at")
+    list_filter = ("status", "provider", "created_at")
+    search_fields = ("agent__name", "task__title", "error_message")
+    readonly_fields = ("created_at", "updated_at", "started_at", "finished_at", "output_text", "error_message", "prompt_tokens", "completion_tokens", "total_tokens", "estimated_cost_usd", "routing_reason")
+
+
+@admin.register(AIProvider)
+class AIProviderAdmin(admin.ModelAdmin):
+    list_display = ("name", "base_url", "is_active", "is_default", "key_last_four", "updated_at")
+    list_filter = ("is_active", "is_default")
+    search_fields = ("name", "slug", "base_url")
+    readonly_fields = ("api_key_encrypted", "key_last_four", "created_at", "updated_at")
+
+
+@admin.register(AIModel)
+class AIModelAdmin(admin.ModelAdmin):
+    list_display = ("model_id", "display_name", "provider", "is_enabled", "is_default", "input_cost_per_million", "output_cost_per_million", "pricing_status")
+    list_filter = ("provider", "pricing_status", "is_enabled", "is_default")
+    search_fields = ("model_id", "display_name", "provider__name")

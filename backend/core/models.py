@@ -1,0 +1,268 @@
+from django.conf import settings
+from django.db import models
+from django.utils.text import slugify
+
+
+class Department(models.Model):
+    name = models.CharField(max_length=100, unique=True)
+    slug = models.SlugField(max_length=120, unique=True)
+    description = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
+    sort_order = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("sort_order", "name")
+
+    def save(self, *args, **kwargs):
+        if not self.slug:
+            self.slug = slugify(self.name)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.name
+
+
+class Agent(models.Model):
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        ACTIVE = "active", "Active"
+        PAUSED = "paused", "Paused"
+        DISABLED = "disabled", "Disabled"
+
+    class ModelPolicy(models.TextChoices):
+        SMART = "smart", "Smart routing"
+        FIXED = "fixed", "Fixed model"
+
+    class AutonomyLevel(models.TextChoices):
+        RESTRICTED = "restricted", "Restricted"
+        STANDARD = "standard", "Standard"
+        APPROVAL_REQUIRED = "approval_required", "Approval required"
+
+    name = models.CharField(max_length=120)
+    slug = models.SlugField(max_length=140, unique=True)
+    department = models.ForeignKey(Department, on_delete=models.PROTECT, related_name="agents")
+    role = models.CharField(max_length=120)
+    description = models.TextField(blank=True)
+    responsibilities = models.JSONField(default=list, blank=True)
+    allowed_tools = models.JSONField(default=list, blank=True)
+    model_policy = models.CharField(max_length=12, choices=ModelPolicy.choices, default=ModelPolicy.SMART)
+    preferred_model = models.CharField(max_length=120, blank=True)
+    autonomy_level = models.CharField(max_length=20, choices=AutonomyLevel.choices, default=AutonomyLevel.RESTRICTED)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.DRAFT)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("department__sort_order", "name")
+
+    def save(self, *args, **kwargs):
+        if not self.slug:
+            self.slug = slugify(self.name)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.name} ({self.department.name})"
+
+
+class Project(models.Model):
+    class Status(models.TextChoices):
+        PLANNING = "planning", "Planning"
+        ACTIVE = "active", "Active"
+        ON_HOLD = "on_hold", "On hold"
+        COMPLETED = "completed", "Completed"
+        ARCHIVED = "archived", "Archived"
+
+    name = models.CharField(max_length=160)
+    slug = models.SlugField(max_length=180, unique=True)
+    client_name = models.CharField(max_length=160, blank=True)
+    description = models.TextField(blank=True)
+    repository_url = models.URLField(blank=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PLANNING)
+    start_date = models.DateField(null=True, blank=True)
+    target_date = models.DateField(null=True, blank=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="created_projects")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-updated_at", "name")
+
+    def save(self, *args, **kwargs):
+        if not self.slug:
+            self.slug = slugify(self.name)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.name
+
+
+class Task(models.Model):
+    class Status(models.TextChoices):
+        BACKLOG = "backlog", "Backlog"
+        TODO = "todo", "To do"
+        IN_PROGRESS = "in_progress", "In progress"
+        BLOCKED = "blocked", "Blocked"
+        IN_REVIEW = "in_review", "In review"
+        DONE = "done", "Done"
+        CANCELLED = "cancelled", "Cancelled"
+
+    class Priority(models.TextChoices):
+        LOW = "low", "Low"
+        NORMAL = "normal", "Normal"
+        HIGH = "high", "High"
+        URGENT = "urgent", "Urgent"
+
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="tasks")
+    title = models.CharField(max_length=200)
+    description = models.TextField(blank=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.BACKLOG)
+    priority = models.CharField(max_length=10, choices=Priority.choices, default=Priority.NORMAL)
+    assigned_agent = models.ForeignKey(Agent, null=True, blank=True, on_delete=models.SET_NULL, related_name="tasks")
+    due_date = models.DateField(null=True, blank=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="created_tasks")
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("project", "status", "-priority", "due_date", "-created_at")
+
+    def __str__(self):
+        return f"{self.project.name}: {self.title}"
+
+
+class AgentExecution(models.Model):
+    class Status(models.TextChoices):
+        AWAITING_APPROVAL = "awaiting_approval", "Awaiting approval"
+        QUEUED = "queued", "Queued"
+        RUNNING = "running", "Running"
+        SUCCEEDED = "succeeded", "Succeeded"
+        FAILED = "failed", "Failed"
+        CANCELLED = "cancelled", "Cancelled"
+
+    task = models.ForeignKey(Task, on_delete=models.CASCADE, related_name="executions")
+    agent = models.ForeignKey(Agent, on_delete=models.PROTECT, related_name="executions")
+    requested_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="agent_executions")
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="approved_agent_executions")
+    status = models.CharField(max_length=24, choices=Status.choices, default=Status.QUEUED)
+    input_prompt = models.TextField()
+    output_text = models.TextField(blank=True)
+    provider = models.CharField(max_length=40, blank=True)
+    model = models.CharField(max_length=120, blank=True)
+    routing_reason = models.CharField(max_length=240, blank=True)
+    prompt_tokens = models.PositiveIntegerField(default=0)
+    completion_tokens = models.PositiveIntegerField(default=0)
+    total_tokens = models.PositiveIntegerField(default=0)
+    usage_reported = models.BooleanField(default=False)
+    estimated_cost_usd = models.DecimalField(max_digits=14, decimal_places=8, null=True, blank=True)
+    latency_ms = models.PositiveIntegerField(default=0)
+    error_message = models.TextField(blank=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    recovery_count = models.PositiveSmallIntegerField(default=0)
+    class ExecutionMode(models.TextChoices):
+        TEXT = "text", "Text response"
+        BROWSER = "browser", "Browser automation"
+
+    execution_mode = models.CharField(max_length=12, choices=ExecutionMode.choices, default=ExecutionMode.TEXT)
+    tool_plan = models.JSONField(default=dict, blank=True)
+    tool_results = models.JSONField(default=list, blank=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
+    def __str__(self):
+        return f"Execution #{self.pk} — {self.agent.name} — {self.status}"
+
+
+class AgentExecutionEvent(models.Model):
+    class EventType(models.TextChoices):
+        QUEUED = "queued", "Queued"
+        AWAITING_APPROVAL = "awaiting_approval", "Awaiting approval"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+        STARTED = "started", "Started"
+        TOOL_COMPLETED = "tool_completed", "Browser tool completed"
+        TOOL_FAILED = "tool_failed", "Browser tool failed"
+        PROVIDER_ATTEMPT_FAILED = "provider_attempt_failed", "Provider attempt failed"
+        RETRY_SCHEDULED = "retry_scheduled", "Retry scheduled"
+        RECOVERED = "recovered", "Recovered"
+        SUCCEEDED = "succeeded", "Succeeded"
+        FAILED = "failed", "Failed"
+
+    execution = models.ForeignKey(AgentExecution, on_delete=models.CASCADE, related_name="events")
+    event_type = models.CharField(max_length=40, choices=EventType.choices)
+    message = models.TextField(blank=True)
+    details = models.JSONField(default=dict, blank=True)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="agent_execution_events",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("created_at", "id")
+        indexes = [
+            models.Index(fields=("execution", "created_at"), name="exec_event_timeline_idx"),
+        ]
+
+    def __str__(self):
+        return f"Execution #{self.execution_id}: {self.get_event_type_display()}"
+
+
+class AIProvider(models.Model):
+    name = models.CharField(max_length=100)
+    slug = models.SlugField(max_length=120, unique=True)
+    base_url = models.URLField(max_length=500)
+    api_key_encrypted = models.TextField(blank=True)
+    key_last_four = models.CharField(max_length=4, blank=True)
+    is_active = models.BooleanField(default=True)
+    is_default = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("name",)
+
+    def save(self, *args, **kwargs):
+        if not self.slug:
+            self.slug = slugify(self.name)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.name
+
+
+class AIModel(models.Model):
+    provider = models.ForeignKey(AIProvider, on_delete=models.CASCADE, related_name="models")
+    model_id = models.CharField(max_length=160)
+    display_name = models.CharField(max_length=160, blank=True)
+    capabilities = models.JSONField(default=list, blank=True)
+    context_window = models.PositiveIntegerField(default=0)
+    input_cost_per_million = models.DecimalField(max_digits=12, decimal_places=6, default=0)
+    output_cost_per_million = models.DecimalField(max_digits=12, decimal_places=6, default=0)
+    class PricingStatus(models.TextChoices):
+        FREE = "free", "Free"
+        PAID = "paid", "Paid"
+        UNKNOWN = "unknown", "Unknown"
+
+    pricing_status = models.CharField(max_length=10, choices=PricingStatus.choices, default=PricingStatus.UNKNOWN)
+    is_enabled = models.BooleanField(default=True)
+    is_default = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("provider__name", "display_name", "model_id")
+        constraints = [
+            models.UniqueConstraint(fields=("provider", "model_id"), name="unique_provider_model_id"),
+        ]
+
+    def __str__(self):
+        return f"{self.provider.name}: {self.display_name or self.model_id}"

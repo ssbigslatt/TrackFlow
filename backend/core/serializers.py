@@ -1,0 +1,156 @@
+from rest_framework import serializers
+from .models import AIModel, AIProvider, Agent, AgentExecution, AgentExecutionEvent, Department, Project, Task
+
+
+class DepartmentSerializer(serializers.ModelSerializer):
+    agent_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = Department
+        fields = ("id", "name", "slug", "description", "is_active", "sort_order", "agent_count", "created_at", "updated_at")
+        read_only_fields = ("id", "slug", "created_at", "updated_at")
+
+
+class AgentSerializer(serializers.ModelSerializer):
+    department_name = serializers.CharField(source="department.name", read_only=True)
+
+    class Meta:
+        model = Agent
+        fields = ("id", "name", "slug", "department", "department_name", "role", "description", "responsibilities", "allowed_tools", "model_policy", "preferred_model", "autonomy_level", "status", "created_at", "updated_at")
+        read_only_fields = ("id", "slug", "created_at", "updated_at")
+
+
+class ProjectSerializer(serializers.ModelSerializer):
+    created_by_username = serializers.CharField(source="created_by.get_username", read_only=True)
+    task_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = Project
+        fields = ("id", "name", "slug", "client_name", "description", "repository_url", "status", "start_date", "target_date", "created_by", "created_by_username", "task_count", "created_at", "updated_at")
+        read_only_fields = ("id", "slug", "created_by", "created_by_username", "task_count", "created_at", "updated_at")
+
+
+class TaskSerializer(serializers.ModelSerializer):
+    project_name = serializers.CharField(source="project.name", read_only=True)
+    assigned_agent_name = serializers.CharField(source="assigned_agent.name", read_only=True, allow_null=True)
+    created_by_username = serializers.CharField(source="created_by.get_username", read_only=True)
+
+    class Meta:
+        model = Task
+        fields = ("id", "project", "project_name", "title", "description", "status", "priority", "assigned_agent", "assigned_agent_name", "due_date", "created_by", "created_by_username", "started_at", "completed_at", "created_at", "updated_at")
+        read_only_fields = ("id", "created_by", "created_by_username", "started_at", "completed_at", "created_at", "updated_at")
+
+    def validate(self, attrs):
+        agent = attrs.get("assigned_agent", getattr(self.instance, "assigned_agent", None))
+        if agent and agent.status != Agent.Status.ACTIVE:
+            raise serializers.ValidationError({"assigned_agent": "Only active agents can be assigned to tasks."})
+        return attrs
+
+
+class AgentExecutionSerializer(serializers.ModelSerializer):
+    agent_name = serializers.CharField(source="agent.name", read_only=True)
+    tool_results = serializers.SerializerMethodField()
+
+    def get_tool_results(self, obj):
+        # Evidence files are available only through the authenticated evidence endpoint.
+        # Never expose absolute filesystem paths in the execution API response.
+        safe_results = []
+        for result in obj.tool_results or []:
+            if not isinstance(result, dict):
+                continue
+            safe_result = dict(result)
+            evidence_path = safe_result.pop("evidence_path", None)
+            if evidence_path:
+                safe_result["has_evidence"] = True
+            safe_results.append(safe_result)
+        return safe_results
+    task_title = serializers.CharField(source="task.title", read_only=True)
+    requested_by_username = serializers.CharField(source="requested_by.get_username", read_only=True)
+    approved_by_username = serializers.CharField(source="approved_by.get_username", read_only=True, allow_null=True)
+
+    class Meta:
+        model = AgentExecution
+        fields = (
+            "id", "task", "task_title", "agent", "agent_name", "requested_by",
+            "requested_by_username", "approved_by", "approved_by_username", "status",
+            "input_prompt", "output_text", "provider", "model", "routing_reason",
+            "prompt_tokens", "completion_tokens", "total_tokens", "usage_reported",
+            "estimated_cost_usd", "latency_ms", "error_message", "attempts", "execution_mode",
+            "tool_plan", "tool_results", "started_at", "finished_at", "created_at", "updated_at",
+        )
+        read_only_fields = fields
+
+
+class AgentExecutionEventSerializer(serializers.ModelSerializer):
+    actor_username = serializers.CharField(source="actor.get_username", read_only=True, allow_null=True)
+
+    class Meta:
+        model = AgentExecutionEvent
+        fields = ("id", "event_type", "message", "details", "actor", "actor_username", "created_at")
+        read_only_fields = fields
+
+
+class AIProviderSerializer(serializers.ModelSerializer):
+    api_key = serializers.CharField(write_only=True, required=False, allow_blank=True, trim_whitespace=False)
+    key_configured = serializers.SerializerMethodField()
+    masked_key = serializers.SerializerMethodField()
+    model_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = AIProvider
+        fields = (
+            "id", "name", "slug", "base_url", "api_key", "key_configured", "masked_key",
+            "is_active", "is_default", "model_count", "created_at", "updated_at",
+        )
+        read_only_fields = ("id", "slug", "key_configured", "masked_key", "model_count", "created_at", "updated_at")
+
+    def get_key_configured(self, obj):
+        return bool(obj.api_key_encrypted)
+
+    def get_masked_key(self, obj):
+        return f"••••••••{obj.key_last_four}" if obj.key_last_four else ""
+
+    def create(self, validated_data):
+        api_key = validated_data.pop("api_key", "").strip()
+        if api_key:
+            from .services.key_vault import AIKeyEncryptionError, encrypt_api_key
+            try:
+                validated_data["api_key_encrypted"] = encrypt_api_key(api_key)
+            except AIKeyEncryptionError as exc:
+                raise serializers.ValidationError({"api_key": str(exc)}) from exc
+            validated_data["key_last_four"] = api_key[-4:]
+        return AIProvider.objects.create(**validated_data)
+
+    def update(self, instance, validated_data):
+        api_key = validated_data.pop("api_key", None)
+        if api_key is not None and api_key.strip():
+            from .services.key_vault import AIKeyEncryptionError, encrypt_api_key
+            try:
+                instance.api_key_encrypted = encrypt_api_key(api_key.strip())
+            except AIKeyEncryptionError as exc:
+                raise serializers.ValidationError({"api_key": str(exc)}) from exc
+            instance.key_last_four = api_key.strip()[-4:]
+        for attr, value in validated_data.items():
+            setattr(instance, attr, value)
+        instance.save()
+        return instance
+
+
+class AIModelSerializer(serializers.ModelSerializer):
+    provider_name = serializers.CharField(source="provider.name", read_only=True)
+    provider_is_active = serializers.BooleanField(source="provider.is_active", read_only=True)
+
+    class Meta:
+        model = AIModel
+        fields = (
+            "id", "provider", "provider_name", "provider_is_active", "model_id", "display_name",
+            "capabilities", "context_window", "input_cost_per_million", "output_cost_per_million",
+            "pricing_status", "is_enabled", "is_default", "created_at", "updated_at",
+        )
+        read_only_fields = ("id", "provider_name", "provider_is_active", "created_at", "updated_at")
+
+    def validate(self, attrs):
+        provider = attrs.get("provider", getattr(self.instance, "provider", None))
+        if provider and not provider.is_active:
+            raise serializers.ValidationError({"provider": "Activate the provider before adding models."})
+        return attrs

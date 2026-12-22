@@ -1,2 +1,62 @@
 # TrackFlow
-Perfomance tracking system
+
+**BC Labs AI — Performance tracking system**
+
+BC Labs AI is the operating platform for an AI-enabled software company. It coordinates people, AI agents, projects, client operations and software delivery through one controlled workspace.
+
+The Chairman remains in control of strategy, budgets, sensitive commitments and production releases. AI agents may execute approved routine work within explicit permissions, budgets and project boundaries.
+
+## Project goal
+
+Deliver a usable first MVP by **31 December 2026**.
+
+## MVP capabilities
+
+- Chairman login and executive dashboard
+- Department and AI agent registry
+- AI provider/model configuration with secure credential handling
+- Smart model routing and compatible provider fallback
+- Projects, tasks and agent task assignment
+- Approval queue and audit trail
+- Controlled Playwright browser automation with per-agent tool permissions and Chairman approval for state-changing actions
+- Usage and cost tracking foundations
+- GitHub integration foundations
+- Background job processing and operational health
+
+## Proposed technology
+
+| Layer | Starting choice |
+|---|---|
+| Backend API | Django + Django REST Framework |
+| Frontend | Next.js |
+| Database | PostgreSQL |
+| Background jobs | Redis + Celery |
+| Browser automation / QA | Playwright (controlled tool registry) |
+| Deployment | Docker Compose |
+
+This is a modular-monolith starting point. Services will only be split out when real scale or isolation requirements justify it.
+
+## Repository structure
+
+- `backend/` — Django API and domain apps
+- `frontend/` — Next.js Chairman dashboard
+- `docs/` — requirements, architecture and delivery plan
+- `infra/` — local and deployment infrastructure
+- `scripts/` — developer and operational scripts
+
+## Development principles
+
+1. Security and tenant/project isolation from the beginning.
+2. No secrets, API keys or passwords committed to Git.
+3. Human approval for sensitive financial, contractual and production actions.
+4. Every agent action must be attributable, permission-checked and auditable.
+5. Build a working vertical slice before adding more departments.
+6. Keep client data and project resources isolated.
+
+## Current status
+
+The project includes the Chairman dashboard foundation, department/agent registry, projects and tasks, provider/model management, encrypted provider-key storage, smart model routing, provider fallback, and usage/cost reporting foundations. OpenRouter has been manually verified from Windows PowerShell, but it has **not yet been configured in the deployed BC Labs AI application**. Follow the [OpenRouter setup and end-to-end testing guide](docs/OPENROUTER_SETUP_AND_TESTING.md) before treating the integration as complete.
+
+## Getting started
+
+See [Local Development Setup](docs/LOCAL_DEVELOPMENT.md) for Docker-based instructions to run the current scaffold. For the browser execution safety model, configuration, and current limitations, read [Controlled Browser Automation](docs/CONTROLLED_BROWSER_AUTOMATION.md).

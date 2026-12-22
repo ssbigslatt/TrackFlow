@@ -1,0 +1,329 @@
+import mimetypes
+from pathlib import Path
+
+from django.conf import settings
+from django.http import FileResponse
+from django.db import connection
+from django.db.models import Count, Sum, Avg
+from django.utils import timezone
+from django.http import JsonResponse
+from rest_framework import permissions, viewsets
+from rest_framework.decorators import action, api_view, permission_classes
+from rest_framework.response import Response
+
+from .models import AIModel, AIProvider, Agent, AgentExecution, AgentExecutionEvent, Department, Project, Task
+from .serializers import AIModelSerializer, AIProviderSerializer, AgentExecutionEventSerializer, AgentExecutionSerializer, AgentSerializer, DepartmentSerializer, ProjectSerializer, TaskSerializer
+from .audit import record_execution_event
+
+
+@api_view(["GET"])
+@permission_classes([permissions.AllowAny])
+def health(request):
+    database_status = "ok"
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1")
+            cursor.fetchone()
+    except Exception:
+        database_status = "unavailable"
+    overall_status = "ok" if database_status == "ok" else "degraded"
+    return JsonResponse({"status": overall_status, "service": "bc-labs-ai-api", "database": database_status, "timestamp": timezone.now().isoformat()}, status=200 if overall_status == "ok" else 503)
+
+
+class AdminWritePermission(permissions.IsAdminUser):
+    """Only trusted staff users can configure internal operations."""
+
+
+class DepartmentViewSet(viewsets.ModelViewSet):
+    queryset = Department.objects.annotate(agent_count=Count("agents"))
+    serializer_class = DepartmentSerializer
+    permission_classes = (AdminWritePermission,)
+
+
+class AgentViewSet(viewsets.ModelViewSet):
+    queryset = Agent.objects.select_related("department").all()
+    serializer_class = AgentSerializer
+    permission_classes = (AdminWritePermission,)
+
+
+class ProjectViewSet(viewsets.ModelViewSet):
+    queryset = Project.objects.select_related("created_by").annotate(task_count=Count("tasks"))
+    serializer_class = ProjectSerializer
+    permission_classes = (AdminWritePermission,)
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+
+class TaskViewSet(viewsets.ModelViewSet):
+    queryset = Task.objects.select_related("project", "assigned_agent", "created_by").all()
+    serializer_class = TaskSerializer
+    permission_classes = (AdminWritePermission,)
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        project_id = self.request.query_params.get("project")
+        if project_id:
+            queryset = queryset.filter(project_id=project_id)
+        return queryset
+
+
+@api_view(["GET"])
+@permission_classes([AdminWritePermission])
+def command_summary(request):
+    return Response({
+        "departments": Department.objects.filter(is_active=True).count(),
+        "agents": Agent.objects.count(),
+        "active_agents": Agent.objects.filter(status=Agent.Status.ACTIVE).count(),
+        "paused_agents": Agent.objects.filter(status=Agent.Status.PAUSED).count(),
+        "draft_agents": Agent.objects.filter(status=Agent.Status.DRAFT).count(),
+        "projects": Project.objects.exclude(status=Project.Status.ARCHIVED).count(),
+        "active_projects": Project.objects.filter(status=Project.Status.ACTIVE).count(),
+        "open_tasks": Task.objects.exclude(status__in=[Task.Status.DONE, Task.Status.CANCELLED]).count(),
+        "tasks_in_progress": Task.objects.filter(status=Task.Status.IN_PROGRESS).count(),
+        "pending_approvals": AgentExecution.objects.filter(status=AgentExecution.Status.AWAITING_APPROVAL).count(),
+    })
+
+
+class AgentExecutionViewSet(viewsets.ModelViewSet):
+    http_method_names = ["get", "post", "head", "options"]
+    queryset = AgentExecution.objects.select_related(
+        "task", "agent", "requested_by", "approved_by"
+    ).all()
+    serializer_class = AgentExecutionSerializer
+    permission_classes = (AdminWritePermission,)
+
+    def create(self, request, *args, **kwargs):
+        task_id = request.data.get("task")
+        prompt = str(request.data.get("input_prompt", "")).strip()
+        execution_mode = request.data.get("execution_mode", AgentExecution.ExecutionMode.TEXT)
+        if execution_mode not in AgentExecution.ExecutionMode.values:
+            return Response({"detail": "execution_mode must be text or browser."}, status=400)
+        if not task_id or not prompt:
+            return Response({"detail": "Both task and input_prompt are required."}, status=400)
+        try:
+            task = Task.objects.select_related("assigned_agent", "assigned_agent__department").get(pk=task_id)
+        except (Task.DoesNotExist, ValueError, TypeError):
+            return Response({"detail": "Task not found."}, status=404)
+        agent = task.assigned_agent
+        if not agent:
+            return Response({"detail": "Assign an agent to this task before requesting execution."}, status=400)
+        if agent.status != Agent.Status.ACTIVE:
+            return Response({"detail": "Only active agents can execute tasks."}, status=400)
+        if task.status in (Task.Status.DONE, Task.Status.CANCELLED):
+            return Response({"detail": "Completed or cancelled tasks cannot be executed."}, status=400)
+
+        if execution_mode == AgentExecution.ExecutionMode.BROWSER:
+            if not settings.BROWSER_ALLOWED_DOMAINS:
+                return Response({"detail": "Browser automation is disabled until BROWSER_ALLOWED_DOMAINS is configured."}, status=400)
+            browser_tools = [
+                tool for tool in (agent.allowed_tools or [])
+                if isinstance(tool, str) and tool.startswith("browser.")
+            ]
+            if not browser_tools:
+                return Response({"detail": "Enable specific browser.* tools for this agent before requesting browser automation."}, status=400)
+
+        approval_required = (
+            execution_mode == AgentExecution.ExecutionMode.TEXT
+            and agent.autonomy_level == Agent.AutonomyLevel.APPROVAL_REQUIRED
+        )
+        execution = AgentExecution.objects.create(
+            task=task,
+            agent=agent,
+            requested_by=request.user,
+            input_prompt=prompt,
+            execution_mode=execution_mode,
+            status=AgentExecution.Status.AWAITING_APPROVAL if approval_required else AgentExecution.Status.QUEUED,
+        )
+        record_execution_event(
+            execution,
+            AgentExecutionEvent.EventType.AWAITING_APPROVAL if approval_required else AgentExecutionEvent.EventType.QUEUED,
+            "Execution request submitted for Chairman approval." if approval_required else "Execution request queued.",
+            actor=request.user,
+        )
+        if not approval_required:
+            from .tasks import execute_agent_task
+            try:
+                execute_agent_task.delay(execution.pk)
+            except Exception:
+                execution.status = AgentExecution.Status.FAILED
+                execution.error_message = "The background worker is unavailable. Start the Celery worker and try again."
+                execution.finished_at = timezone.now()
+                execution.save(update_fields=["status", "error_message", "finished_at", "updated_at"])
+                record_execution_event(
+                    execution, AgentExecutionEvent.EventType.FAILED,
+                    "Execution could not be queued because the background worker was unavailable.",
+                    actor=request.user,
+                )
+                return Response(AgentExecutionSerializer(execution).data, status=503)
+        return Response(AgentExecutionSerializer(execution).data, status=202)
+
+    @action(detail=True, methods=["post"])
+    def reject(self, request, pk=None):
+        execution = self.get_object()
+        if execution.status != AgentExecution.Status.AWAITING_APPROVAL:
+            return Response({"detail": "This execution is not waiting for approval."}, status=400)
+        execution.status = AgentExecution.Status.CANCELLED
+        execution.error_message = "Rejected by Chairman."
+        execution.finished_at = timezone.now()
+        execution.save(update_fields=["status", "error_message", "finished_at", "updated_at"])
+        record_execution_event(
+            execution, AgentExecutionEvent.EventType.REJECTED, "Chairman rejected the execution request.",
+            actor=request.user,
+        )
+        return Response(AgentExecutionSerializer(execution).data)
+
+    @action(detail=True, methods=["post"])
+    def approve(self, request, pk=None):
+        execution = self.get_object()
+        if execution.status != AgentExecution.Status.AWAITING_APPROVAL:
+            return Response({"detail": "This execution is not waiting for approval."}, status=400)
+        execution.approved_by = request.user
+        execution.status = AgentExecution.Status.QUEUED
+        execution.save(update_fields=["approved_by", "status", "updated_at"])
+        record_execution_event(
+            execution, AgentExecutionEvent.EventType.APPROVED, "Chairman approved the execution request.",
+            actor=request.user,
+        )
+        record_execution_event(
+            execution, AgentExecutionEvent.EventType.QUEUED, "Approved execution added to the worker queue.",
+            actor=request.user,
+        )
+        from .tasks import execute_agent_task
+        try:
+            execute_agent_task.delay(execution.pk)
+        except Exception:
+            execution.status = AgentExecution.Status.FAILED
+            execution.error_message = "The background worker is unavailable. Start the Celery worker and try again."
+            execution.finished_at = timezone.now()
+            execution.save(update_fields=["status", "error_message", "finished_at", "updated_at"])
+            record_execution_event(
+                execution, AgentExecutionEvent.EventType.FAILED,
+                "Approved execution could not be queued because the background worker was unavailable.",
+                actor=request.user,
+            )
+            return Response(AgentExecutionSerializer(execution).data, status=503)
+        return Response(AgentExecutionSerializer(execution).data, status=202)
+
+    @action(detail=True, methods=["get"])
+    def events(self, request, pk=None):
+        execution = self.get_object()
+        events = execution.events.select_related("actor").all()
+        return Response(AgentExecutionEventSerializer(events, many=True).data)
+
+    @action(detail=True, methods=["get"])
+    def evidence(self, request, pk=None):
+        execution = self.get_object()
+        try:
+            step = int(request.query_params.get("step", ""))
+        except (TypeError, ValueError):
+            return Response({"detail": "A valid evidence step is required."}, status=400)
+        evidence = next(
+            (item for item in execution.tool_results if item.get("step") == step and item.get("evidence_path")),
+            None,
+        )
+        if not evidence:
+            return Response({"detail": "Evidence not found."}, status=404)
+        root = Path(settings.BROWSER_EVIDENCE_DIR).resolve()
+        path = Path(evidence["evidence_path"]).resolve()
+        if root not in path.parents or not path.is_file():
+            return Response({"detail": "Evidence not found."}, status=404)
+        content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        return FileResponse(path.open("rb"), content_type=content_type, as_attachment=True, filename=path.name)
+
+
+class AIProviderViewSet(viewsets.ModelViewSet):
+    queryset = AIProvider.objects.annotate(model_count=Count("models")).all()
+    serializer_class = AIProviderSerializer
+    permission_classes = (AdminWritePermission,)
+
+    def perform_create(self, serializer):
+        provider = serializer.save()
+        if provider.is_default:
+            AIProvider.objects.exclude(pk=provider.pk).update(is_default=False)
+
+    def perform_update(self, serializer):
+        provider = serializer.save()
+        if provider.is_default:
+            AIProvider.objects.exclude(pk=provider.pk).update(is_default=False)
+
+    @action(detail=True, methods=["post"])
+    def test(self, request, pk=None):
+        provider = self.get_object()
+        from .services.ai_provider import AIProviderError, test_provider_connection
+        try:
+            available = test_provider_connection(provider)
+        except Exception as exc:
+            message = str(exc)
+            if "AI_ENCRYPTION_KEY" in message:
+                return Response({"ok": False, "detail": message}, status=503)
+            return Response({"ok": False, "detail": message}, status=400)
+        return Response({"ok": True, "detail": "Provider connection successful.", "models": available})
+
+
+class AIModelViewSet(viewsets.ModelViewSet):
+    queryset = AIModel.objects.select_related("provider").all()
+    serializer_class = AIModelSerializer
+    permission_classes = (AdminWritePermission,)
+
+    def perform_create(self, serializer):
+        model = serializer.save()
+        if model.is_default:
+            AIModel.objects.exclude(pk=model.pk).update(is_default=False)
+
+    def perform_update(self, serializer):
+        model = serializer.save()
+        if model.is_default:
+            AIModel.objects.exclude(pk=model.pk).update(is_default=False)
+
+
+
+@api_view(["GET"])
+@permission_classes([AdminWritePermission])
+def usage_summary(request):
+    executions = AgentExecution.objects.filter(status=AgentExecution.Status.SUCCEEDED)
+    totals = executions.aggregate(
+        executions=Count("id"),
+        prompt_tokens=Sum("prompt_tokens"),
+        completion_tokens=Sum("completion_tokens"),
+        total_tokens=Sum("total_tokens"),
+        estimated_cost_usd=Sum("estimated_cost_usd"),
+        average_latency_ms=Avg("latency_ms"),
+    )
+    cost_unavailable = executions.filter(estimated_cost_usd__isnull=True).count()
+    usage_unreported = executions.filter(usage_reported=False).count()
+    by_model = list(
+        executions.values("provider", "model")
+        .annotate(
+            executions=Count("id"),
+            total_tokens=Sum("total_tokens"),
+            estimated_cost_usd=Sum("estimated_cost_usd"),
+        )
+        .order_by("-executions")[:20]
+    )
+    by_agent = list(
+        executions.values("agent__name", "agent__department__name")
+        .annotate(
+            executions=Count("id"),
+            total_tokens=Sum("total_tokens"),
+            estimated_cost_usd=Sum("estimated_cost_usd"),
+        )
+        .order_by("-executions")[:20]
+    )
+    return Response({
+        "totals": {
+            "executions": totals["executions"] or 0,
+            "prompt_tokens": totals["prompt_tokens"] or 0,
+            "completion_tokens": totals["completion_tokens"] or 0,
+            "total_tokens": totals["total_tokens"] or 0,
+            "estimated_cost_usd": str(totals["estimated_cost_usd"]) if totals["estimated_cost_usd"] is not None else None,
+            "average_latency_ms": round(totals["average_latency_ms"] or 0),
+            "cost_unavailable_executions": cost_unavailable,
+            "usage_unreported_executions": usage_unreported,
+        },
+        "by_model": by_model,
+        "by_agent": by_agent,
+    })

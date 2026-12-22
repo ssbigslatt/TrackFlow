@@ -1,0 +1,14 @@
+import os
+from celery import Celery
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+app = Celery("bclabsiai")
+app.config_from_object("django.conf:settings", namespace="CELERY")
+app.autodiscover_tasks()
+
+app.conf.beat_schedule = {
+    "recover-stale-ai-executions-every-minute": {
+        "task": "core.tasks.recover_stale_agent_executions",
+        "schedule": 60.0,
+    },
+}
